@@ -6,12 +6,27 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "cors": "2.8.5",
-    "dotenv": "^17.2.2",
-    "express": "4.18.2",
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
     "express-rate-limit": "^8.1.0",
     "express-validator": "^7.2.1",
     "helmet": "^8.1.0",
+    "node-fetch": "^3.3.2",
     "sqlite3": "^5.1.7"
-  }
+  },
+  "description": "",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zrobards/financial-tracking.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/zrobards/financial-tracking/issues"
+  },
+  "homepage": "https://github.com/zrobards/financial-tracking#readme"
+  
+  
 }
