@@ -1,8 +1,11 @@
 node_modules/
+
+# Ignore all real environment files
 .env
+.env.*
+!.env.example
+
 data/*.json
 data/uploads/
 .DS_Store
 *.log
-.env
-node_modules/
