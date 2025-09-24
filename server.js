@@ -1,7 +1,11 @@
 const express = require('express');
 const fs = require('fs').promises;
+const fssync = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const cors = require('cors');
+let SquareClient = null;
+let SquareEnvironment = null;
 
 require('dotenv').config({ path: '.env' });
 require('dotenv').config({ path: '.env.claude' });
@@ -14,11 +18,21 @@ const AI_ENABLED = process.env.AI_ENABLED === 'true';
 
 const app = express();
 const PORT = 3000;
-const DATA_FILE = './data/financial_data.json';
+const { readData, writeData, DATA_FILE } = require('./src/utils/dataStore');
+const { readIntegrationMeta, writeIntegrationMeta, INTEGRATION_META_FILE } = require('./src/utils/integrationMeta');
+const { mapPlaidCategory } = require('./src/utils/categoryMap');
 
 // Middleware
+// NOTE: Stripe and Squarespace webhooks require raw body for signature verification; register raw parser for those routes only.
 app.use(cors());
-app.use(express.json());
+app.use((req, res, next) => {
+    if (req.originalUrl.startsWith('/webhooks/stripe') || req.originalUrl.startsWith('/webhooks/squarespace') || req.originalUrl.startsWith('/webhooks/square')) {
+        // raw body for webhook signature verification
+        express.raw({ type: '*/*' })(req, res, next);
+    } else {
+        express.json()(req, res, next);
+    }
+});
 app.use(express.static('public'));
 
 // Initialize data file and directory
@@ -111,63 +125,266 @@ async function initializeData() {
         await fs.writeFile(DATA_FILE, JSON.stringify(initialData, null, 2));
         console.log('📊 Created sample financial data');
     }
-}
 
-// Helper functions for data operations
-async function readData() {
+    // Initialize integration metadata file if missing
     try {
-        const data = await fs.readFile(DATA_FILE, 'utf8');
-        return JSON.parse(data);
+        await fs.access(INTEGRATION_META_FILE);
+        console.log('🔗 Integration metadata file exists');
     } catch (error) {
-        console.error('Error reading data:', error);
-        return { expenses: [], income: [] };
-    }
-}
-
-async function writeData(data) {
-    try {
-        await fs.writeFile(DATA_FILE, JSON.stringify(data, null, 2));
-    } catch (error) {
-        console.error('Error writing data:', error);
-        throw error;
-    }
-}
-
-// API Routes
-
-// Dashboard data endpoint
-app.get('/api/dashboard', async (req, res) => {
-    try {
-        const data = await readData();
-        
-        // Calculate totals
-        const totalExpenses = data.expenses.reduce((sum, exp) => sum + exp.amount, 0);
-        const totalIncome = data.income.reduce((sum, inc) => sum + inc.amount, 0);
-        const deductibleExpenses = data.expenses
-            .filter(exp => exp.deductible === 'Yes')
-            .reduce((sum, exp) => sum + exp.amount, 0);
-        
-        const netProfit = totalIncome - totalExpenses;
-        const estimatedTaxSavings = deductibleExpenses * 0.25; // 25% tax bracket assumption
-        
-        const dashboardData = {
-            totalIncome: totalIncome,
-            totalExpenses: totalExpenses,
-            netProfit: netProfit,
-            deductibleExpenses: deductibleExpenses,
-            estimatedTaxSavings: estimatedTaxSavings,
-            expenseCount: data.expenses.length,
-            incomeCount: data.income.length
+        const defaultMeta = {
+            processedStripeEventIds: [],
+            processedSquarespaceOrderIds: [],
+            processedPlaidTransactionIds: [],
+            processedSquarePaymentIds: [],
+            plaid: { access_token: null, item_id: null, last_sync: null }
         };
-        
-        console.log('📊 Dashboard data requested');
-        res.json(dashboardData);
-        
-    } catch (error) {
-        console.error('Dashboard error:', error);
-        res.status(500).json({ error: 'Failed to load dashboard data' });
+        await fs.writeFile(INTEGRATION_META_FILE, JSON.stringify(defaultMeta, null, 2));
+        console.log('🔗 Created integration metadata file');
+    }
+}
+
+function centsToDollars(cents) {
+    return Math.round(cents) / 100;
+}
+
+// ============ Square Webhook (payments) ============
+// Env: SQUARE_WEBHOOK_SIGNATURE_KEY, SQUARE_WEBHOOK_NOTIFICATION_URL (exact URL configured in Square), optional
+function verifySquareSignature(rawBody, signatureFromHeader) {
+    try {
+        const signatureKey = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY;
+        const notificationUrl = process.env.SQUARE_WEBHOOK_NOTIFICATION_URL; // must match exactly
+        if (!signatureKey || !notificationUrl) {
+            console.warn('Square webhook verification skipped: missing SQUARE_WEBHOOK_SIGNATURE_KEY or SQUARE_WEBHOOK_NOTIFICATION_URL');
+            return true;
+        }
+        const hmac = crypto.createHmac('sha1', signatureKey);
+        hmac.update(notificationUrl + rawBody);
+        const expected = hmac.digest('base64');
+        return expected === signatureFromHeader;
+    } catch (e) {
+        console.error('Square signature verify error', e);
+        return false;
+    }
+}
+
+app.post('/webhooks/square', async (req, res) => {
+    try {
+        const rawBody = req.body instanceof Buffer ? req.body.toString('utf8') : (Buffer.isBuffer(req.body) ? req.body.toString('utf8') : req.body);
+        const sig = req.headers['x-square-signature'];
+        if (!verifySquareSignature(rawBody || '', sig)) {
+            return res.status(400).send('Invalid Square signature');
+        }
+        const event = JSON.parse(rawBody || '{}');
+        // Square v2 webhooks structure
+        const type = event?.type || event?.event_type;
+        const data = event?.data?.object || event?.data;
+        if (!type || !data) return res.status(200).send('Ignored');
+
+        // Handle only completed payments
+        if (type.includes('payment') && (type.endsWith('created') || type.endsWith('updated'))) {
+            const payment = data?.payment || data?.object || data;
+            if (!payment) return res.status(200).send('No payment in event');
+            if (payment.status && payment.status !== 'COMPLETED') return res.status(200).send('Payment not completed');
+            const meta = await readIntegrationMeta();
+            meta.processedSquarePaymentIds = meta.processedSquarePaymentIds || [];
+            if (payment.id && meta.processedSquarePaymentIds.includes(payment.id)) {
+                return res.status(200).send('Duplicate');
+            }
+            const amount = payment.amount_money?.amount != null ? payment.amount_money.amount / 100 : (payment.total_money?.amount || 0) / 100;
+            const date = payment.created_at ? payment.created_at.substring(0, 10) : new Date().toISOString().substring(0, 10);
+            const description = payment.note || `Square payment ${payment.id}`;
+
+            const dataStore = await readData();
+            dataStore.income = dataStore.income || [];
+            const incomeEntry = {
+                id: Date.now(),
+                date,
+                amount: Number(amount || 0),
+                source: 'Square Payment',
+                serviceType: 'Individual Therapy',
+                paymentMethod: 'Square',
+                description,
+                external: { provider: 'square', id: payment.id }
+            };
+            dataStore.income.unshift(incomeEntry);
+            await writeData(dataStore);
+            if (payment.id) meta.processedSquarePaymentIds.push(payment.id);
+            await writeIntegrationMeta(meta);
+            return res.status(200).json({ received: true, imported: 1 });
+        }
+        return res.status(200).send('Event ignored');
+    } catch (e) {
+        console.error('Square webhook error', e);
+        return res.status(200).send('OK'); // prevent retries storm
     }
 });
+
+// Initialize Square SDK client if credentials present (with env auto-detect)
+let squareClient = null;
+let selectedSquareEnv = null; // 'sandbox' | 'production'
+async function initSquareClient() {
+    try {
+        ({ Client: SquareClient, Environment: SquareEnvironment } = require('square'));
+    } catch (e) {
+        console.warn('Square SDK not available or failed to load:', e.message);
+        return;
+    }
+    const token = process.env.SQUARE_ACCESS_TOKEN;
+    if (!token) {
+        console.log('ℹ️ Square client not configured (SQUARE_ACCESS_TOKEN missing). Webhook may still be used.');
+        return;
+    }
+
+    const desired = (process.env.SQUARE_ENV || 'auto').toLowerCase();
+
+    async function tryEnv(envName) {
+        const envObj = envName === 'production' ? SquareEnvironment.Production : SquareEnvironment.Sandbox;
+        const client = new SquareClient({ environment: envObj, accessToken: token });
+        try {
+            // probe
+            await client.locationsApi.listLocations();
+            return client;
+        } catch (e) {
+            // Auth errors are expected if wrong env; return null and try other
+            return null;
+        }
+    }
+
+    if (desired === 'production' || desired === 'sandbox') {
+        const envObj = desired === 'production' ? 'production' : 'sandbox';
+        const client = await tryEnv(envObj);
+        if (client) {
+            squareClient = client;
+            selectedSquareEnv = envObj;
+            console.log(`💳 Square client initialized (${envObj})`);
+        } else {
+            console.warn(`⚠️ Failed to initialize Square client for ${envObj}. Check SQUARE_ACCESS_TOKEN and permissions.`);
+        }
+        return;
+    }
+
+    // Auto-detect: try sandbox then production
+    let client = await tryEnv('sandbox');
+    if (client) {
+        squareClient = client;
+        selectedSquareEnv = 'sandbox';
+        console.log('💳 Square client initialized (auto: sandbox)');
+        return;
+    }
+    client = await tryEnv('production');
+    if (client) {
+        squareClient = client;
+        selectedSquareEnv = 'production';
+        console.log('💳 Square client initialized (auto: production)');
+        return;
+    }
+    console.warn('⚠️ Could not initialize Square client in sandbox or production. Verify the access token.');
+}
+
+// Manual Square sync: real when configured, else mock when SQUARE_MOCK=true
+app.post('/api/square/sync', async (req, res) => {
+    try {
+        const meta = await readIntegrationMeta();
+        meta.processedSquarePaymentIds = meta.processedSquarePaymentIds || [];
+
+        // Real sync if client configured
+    if (squareClient) {
+            const paymentsApi = squareClient.paymentsApi;
+            const end = new Date();
+            const start = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+            const beginTime = start.toISOString();
+            const endTime = end.toISOString();
+            let cursor = undefined;
+            let added = 0;
+            const locationIds = (process.env.SQUARE_LOCATION_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+            let page = 0;
+            do {
+                page++;
+                const params = { beginTime, endTime, sortOrder: 'DESC', locationId: locationIds[0], cursor };
+                // Remove undefined keys
+                Object.keys(params).forEach(k => params[k] === undefined && delete params[k]);
+                const resp = await paymentsApi.listPayments(params);
+                const list = resp.result?.payments || resp.body?.payments || [];
+                const dataStore = await readData();
+                dataStore.income = dataStore.income || [];
+                for (const p of list) {
+                    if ((p.status && p.status !== 'COMPLETED') || (p.cardDetails && p.cardDetails.status && p.cardDetails.status !== 'CAPTURED')) continue;
+                    if (p.id && meta.processedSquarePaymentIds.includes(p.id)) continue;
+                    const amount = p.amountMoney?.amount != null ? p.amountMoney.amount / 100 : 0;
+                    const date = p.createdAt ? p.createdAt.substring(0, 10) : new Date().toISOString().substring(0,10);
+                    const description = p.note || `Square payment ${p.id}`;
+                    const entry = {
+                        id: Date.now() + Math.floor(Math.random()*1000),
+                        date,
+                        amount: Number(amount || 0),
+                        source: 'Square Payment',
+                        serviceType: 'Individual Therapy',
+                        paymentMethod: 'Square',
+                        description,
+                        external: { provider: 'square', id: p.id }
+                    };
+                    dataStore.income.unshift(entry);
+                    if (p.id) meta.processedSquarePaymentIds.push(p.id);
+                    added++;
+                }
+                await writeData(dataStore);
+                cursor = resp.result?.cursor || resp.body?.cursor;
+            } while (cursor && page < 5); // cap pages for safety
+            await writeIntegrationMeta(meta);
+            return res.json({ added });
+        }
+
+        // Mock fallback
+        if (process.env.SQUARE_MOCK === 'true') {
+            const mockId = 'sq-mock-' + new Date().getTime();
+            if (meta.processedSquarePaymentIds.includes(mockId)) {
+                return res.json({ added: 0, message: 'No new payments' });
+            }
+            const dataStore = await readData();
+            dataStore.income = dataStore.income || [];
+            dataStore.income.unshift({
+                id: Date.now(),
+                date: new Date().toISOString().substring(0,10),
+                amount: 150.00,
+                source: 'Square Payment',
+                serviceType: 'Individual Therapy',
+                paymentMethod: 'Square',
+                description: 'Mock Square payment import',
+                external: { provider: 'square', id: mockId }
+            });
+            meta.processedSquarePaymentIds.push(mockId);
+            await writeData(dataStore);
+            await writeIntegrationMeta(meta);
+            return res.json({ added: 1 });
+        }
+
+        return res.status(400).json({ error: 'Square not configured. Set SQUARE_ACCESS_TOKEN or SQUARE_MOCK=true.' });
+    } catch (e) {
+        console.error('Square sync error', e);
+        return res.status(500).json({ error: 'Square sync failed' });
+    }
+});
+
+// Helper: list Square locations (useful to set SQUARE_LOCATION_IDS)
+app.get('/api/square/locations', async (req, res) => {
+    try {
+        if (!squareClient) return res.status(400).json({ error: 'Square client not configured' });
+        const resp = await squareClient.locationsApi.listLocations();
+        const locations = resp.result?.locations || resp.body?.locations || [];
+        return res.json(locations.map(l => ({ id: l.id, name: l.name, status: l.status, country: l.country })));
+    } catch (e) {
+        console.error('List locations error', e);
+        return res.status(500).json({ error: 'Failed to list locations' });
+    }
+});
+
+// Helper: Square status
+app.get('/api/square/status', (req, res) => {
+    res.json({ configured: !!squareClient, env: selectedSquareEnv || null });
+});
+
+// API Routes
+app.use('/api/dashboard', require('./src/routes/dashboard'));
 // MICHAEL ROBARDS SPECIFIC BUSINESS EXPENSE SYSTEM
 // Comprehensive business justification system based on Michael's actual practice
 
@@ -604,288 +821,286 @@ app.get('/api/ai/test', async (req, res) => {
 });
 
 // =================== END CLAUDE API INTEGRATION ===================
-// EXPENSE ENDPOINTS
+app.use('/api/expenses', require('./src/routes/expenses'));
 
-// Get all expenses
-app.get('/api/expenses', async (req, res) => {
-    try {
-        const data = await readData();
-        console.log(`📋 Expenses requested: ${data.expenses.length} items`);
-        res.json(data.expenses || []);
-    } catch (error) {
-        console.error('Expenses error:', error);
-        res.status(500).json({ error: 'Failed to load expenses' });
-    }
-});
+app.use('/api/income', require('./src/routes/income'));
 
-// Get single expense by ID (for editing)
-app.get('/api/expenses/:id', async (req, res) => {
-    try {
-        const data = await readData();
-        const expenseId = parseInt(req.params.id);
-        const expense = data.expenses.find(exp => exp.id === expenseId);
-        
-        if (!expense) {
-            return res.status(404).json({ error: 'Expense not found' });
-        }
-        
-        console.log(`📋 Single expense requested: ID ${expenseId}`);
-        res.json(expense);
-    } catch (error) {
-        console.error('Get expense error:', error);
-        res.status(500).json({ error: 'Failed to get expense' });
-    }
-});
-
-// Add new expense
-app.post('/api/expenses', async (req, res) => {
-    try {
-        const data = await readData();
-        
-        const newExpense = {
-            id: Date.now(),
-            date: req.body.date,
-            amount: parseFloat(req.body.amount),
-            vendor: req.body.vendor,
-            category: req.body.category,
-            deductible: req.body.deductible,
-            description: req.body.description,
-            timestamp: new Date().toISOString()
-        };
-        
-        // Add to beginning of array (most recent first)
-        data.expenses.unshift(newExpense);
-        await writeData(data);
-        
-        console.log(`✅ Added expense: ${newExpense.vendor} - $${newExpense.amount}`);
-        res.json({ success: true, expense: newExpense });
-        
-    } catch (error) {
-        console.error('Add expense error:', error);
-        res.status(500).json({ error: 'Failed to save expense' });
-    }
-});
-
-// Update expense
-app.put('/api/expenses/:id', async (req, res) => {
-    try {
-        const data = await readData();
-        const expenseId = parseInt(req.params.id);
-        const expenseIndex = data.expenses.findIndex(exp => exp.id === expenseId);
-        
-        if (expenseIndex === -1) {
-            return res.status(404).json({ error: 'Expense not found' });
-        }
-        
-        // Update the expense
-        data.expenses[expenseIndex] = {
-            ...data.expenses[expenseIndex],
-            date: req.body.date,
-            amount: parseFloat(req.body.amount),
-            vendor: req.body.vendor,
-            category: req.body.category,
-            deductible: req.body.deductible,
-            description: req.body.description,
-            lastModified: new Date().toISOString()
-        };
-        
-        await writeData(data);
-        
-        console.log(`✏️ Updated expense: ${data.expenses[expenseIndex].vendor} - $${data.expenses[expenseIndex].amount}`);
-        res.json({ success: true, expense: data.expenses[expenseIndex] });
-        
-    } catch (error) {
-        console.error('Update expense error:', error);
-        res.status(500).json({ error: 'Failed to update expense' });
-    }
-});
-
-// Delete expense
-app.delete('/api/expenses/:id', async (req, res) => {
-    try 
-    {
-        const data = await readData();
-        const expenseId = parseInt(req.params.id);
-        const expenseIndex = data.expenses.findIndex(exp => exp.id === expenseId);
-
-        if (expenseIndex === -1) 
-        {
-            return res.status(404).json({ error: 'Expense not found' });
-        }
-
-        const deletedExpense = data.expenses[expenseIndex];
-        data.expenses.splice(expenseIndex, 1);
-        await writeData(data);
-
-        console.log(`🗑️ Deleted expense: ${deletedExpense.vendor} - $${deletedExpense.amount}`);
-        res.json({ success: true, deletedExpense });
-    } 
-    catch (error) 
-    {
-        console.error('Delete expense error:', error);
-        res.status(500).json({ error: 'Failed to delete expense' });
-    }
-});
-
-// INCOME ENDPOINTS
-
-// Get all income
-app.get('/api/income', async (req, res) => {
-    try {
-        const data = await readData();
-        console.log(`💰 Income requested: ${data.income.length} items`);
-        res.json(data.income || []);
-    } catch (error) {
-        console.error('Income error:', error);
-        res.status(500).json({ error: 'Failed to load income' });
-    }
-});
-
-// Get single income by ID (for editing)
-app.get('/api/income/:id', async (req, res) => {
-    try {
-        const data = await readData();
-        const incomeId = parseInt(req.params.id);
-        const income = data.income.find(inc => inc.id === incomeId);
-        
-        if (!income) {
-            return res.status(404).json({ error: 'Income not found' });
-        }
-        
-        console.log(`💰 Single income requested: ID ${incomeId}`);
-        res.json(income);
-    } catch (error) {
-        console.error('Get income error:', error);
-        res.status(500).json({ error: 'Failed to get income' });
-    }
-});
-
-// Add new income
-app.post('/api/income', async (req, res) => {
-    try {
-        const data = await readData();
-        
-        const newIncome = {
-            id: Date.now(),
-            date: req.body.date,
-            amount: parseFloat(req.body.amount),
-            source: req.body.source,
-            serviceType: req.body.serviceType,
-            paymentMethod: req.body.paymentMethod,
-            description: req.body.description,
-            timestamp: new Date().toISOString()
-        };
-        
-        // Ensure income array exists
-        if (!data.income) data.income = [];
-        
-        // Add to beginning of array (most recent first)
-        data.income.unshift(newIncome);
-        await writeData(data);
-        
-        console.log(`✅ Added income: ${newIncome.source} - $${newIncome.amount}`);
-        res.json({ success: true, income: newIncome });
-        
-    } catch (error) {
-        console.error('Add income error:', error);
-        res.status(500).json({ error: 'Failed to save income' });
-    }
-});
-
-// Update income
-app.put('/api/income/:id', async (req, res) => {
-    try {
-        const data = await readData();
-        const incomeId = parseInt(req.params.id);
-        const incomeIndex = data.income.findIndex(inc => inc.id === incomeId);
-        
-        if (incomeIndex === -1) {
-            return res.status(404).json({ error: 'Income not found' });
-        }
-        
-        // Update the income
-        data.income[incomeIndex] = {
-            ...data.income[incomeIndex],
-            date: req.body.date,
-            amount: parseFloat(req.body.amount),
-            source: req.body.source,
-            serviceType: req.body.serviceType,
-            paymentMethod: req.body.paymentMethod,
-            description: req.body.description,
-            lastModified: new Date().toISOString()
-        };
-        
-        await writeData(data);
-        
-        console.log(`✏️ Updated income: ${data.income[incomeIndex].source} - $${data.income[incomeIndex].amount}`);
-        res.json({ success: true, income: data.income[incomeIndex] });
-        
-    } catch (error) {
-        console.error('Update income error:', error);
-        res.status(500).json({ error: 'Failed to update income' });
-    }
-});
-
-// Delete income
-app.delete('/api/income/:id', async (req, res) => {
-    try {
-        const data = await readData();
-        const incomeId = parseInt(req.params.id);
-        const incomeIndex = data.income.findIndex(inc => inc.id === incomeId);
-        
-        if (incomeIndex === -1) {
-            return res.status(404).json({ error: 'Income not found' });
-        }
-        
-        const deletedIncome = data.income[incomeIndex];
-        data.income.splice(incomeIndex, 1);
-        await writeData(data);
-        
-        console.log(`🗑️ Deleted income: ${deletedIncome.source} - $${deletedIncome.amount}`);
-        res.json({ success: true, deletedIncome });
-        
-    } catch (error) {
-        console.error('Delete income error:', error);
-        res.status(500).json({ error: 'Failed to delete income' });
-    }
-});
-
-// Export data for tax preparation
-app.get('/api/export/csv', async (req, res) => {
-    try {
-        const data = await readData();
-        const year = req.query.year || new Date().getFullYear();
-        
-        // Filter expenses for the specified year and only deductible ones
-        const yearExpenses = data.expenses.filter(exp => 
-            new Date(exp.date).getFullYear() == year && exp.deductible === 'Yes'
-        );
-        
-        // Create CSV content
-        const csvHeaders = 'Date,Amount,Vendor,Category,Description\n';
-        const csvData = yearExpenses.map(exp => 
-            `"${exp.date}","${exp.amount}","${exp.vendor}","${exp.category}","${exp.description}"`
-        ).join('\n');
-        
-        const csvContent = csvHeaders + csvData;
-        
-        // Set response headers for file download
-        res.setHeader('Content-Type', 'text/csv');
-        res.setHeader('Content-Disposition', `attachment; filename="business_expenses_${year}.csv"`);
-        
-        console.log(`📥 CSV export requested for ${year}: ${yearExpenses.length} deductible expenses`);
-        res.send(csvContent);
-        
-    } catch (error) {
-        console.error('Export error:', error);
-        res.status(500).json({ error: 'Failed to export data' });
-    }
-});
+app.use('/api/export', require('./src/routes/export'));
 
 // Serve main page
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
+
+// ============ AUTOMATIONS & WEBHOOKS ============
+// Stripe webhook for payments (Squarespace often uses Stripe under the hood)
+let stripe = null;
+try {
+    const Stripe = require('stripe');
+    if (process.env.STRIPE_SECRET_KEY) {
+        stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
+            apiVersion: '2024-06-20',
+        });
+    }
+} catch (e) {
+    console.warn('Stripe not initialized:', e.message);
+}
+
+// Stripe webhook endpoint
+app.post('/webhooks/stripe', async (req, res) => {
+    if (!stripe) return res.status(200).send('Stripe not configured');
+    const sig = req.headers['stripe-signature'];
+    const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!endpointSecret) return res.status(200).send('No webhook secret configured');
+
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.body, sig, endpointSecret);
+    } catch (err) {
+        console.error('⚠️  Webhook signature verification failed.', err.message);
+        return res.status(400).send(`Webhook Error: ${err.message}`);
+    }
+
+    const meta = await readIntegrationMeta();
+    if (meta.processedStripeEventIds.includes(event.id)) {
+        return res.status(200).send('Duplicate event ignored');
+    }
+
+    try {
+        if (event.type === 'payment_intent.succeeded' || event.type === 'charge.succeeded' || event.type === 'checkout.session.completed') {
+            // Normalize
+            let amount = 0;
+            let description = '';
+            let source = 'Stripe Payment';
+            let paymentMethod = 'Card';
+            let date = new Date().toISOString().split('T')[0];
+
+            const dataObj = event.data.object;
+            if (event.type === 'payment_intent.succeeded') {
+                amount = centsToDollars(dataObj.amount_received || dataObj.amount || 0);
+                description = dataObj.description || (dataObj.metadata && dataObj.metadata.note) || 'Payment received';
+            } else if (event.type === 'charge.succeeded') {
+                amount = centsToDollars(dataObj.amount || 0);
+                description = dataObj.description || (dataObj.metadata && dataObj.metadata.note) || 'Charge captured';
+            } else if (event.type === 'checkout.session.completed') {
+                amount = centsToDollars(dataObj.amount_total || 0);
+                description = dataObj.metadata && (dataObj.metadata.description || dataObj.metadata.note) || 'Checkout payment';
+            }
+
+            const data = await readData();
+            const newIncome = {
+                id: Date.now(),
+                date,
+                amount,
+                source: dataObj.metadata?.source || source,
+                serviceType: dataObj.metadata?.serviceType || 'Consultation',
+                paymentMethod,
+                description,
+                timestamp: new Date().toISOString(),
+                integration: { provider: 'stripe', eventId: event.id }
+            };
+            if (!data.income) data.income = [];
+            data.income.unshift(newIncome);
+            await writeData(data);
+
+            meta.processedStripeEventIds.push(event.id);
+            await writeIntegrationMeta(meta);
+            console.log(`💳 Stripe income logged: $${amount} | event ${event.id}`);
+        }
+        res.json({ received: true });
+    } catch (e) {
+        console.error('Stripe webhook processing error:', e);
+        res.status(500).send('Webhook handling error');
+    }
+});
+
+// Squarespace Orders webhook (if using Squarespace Commerce)
+// Accepts JSON: https://developers.squarespace.com/commerce-webhooks
+app.post('/webhooks/squarespace', async (req, res) => {
+    try {
+        // Optional signature verification using shared secret
+        const secret = process.env.SQUARESPACE_WEBHOOK_SECRET;
+        if (secret) {
+            const signature = req.headers['x-signature'];
+            const computed = crypto.createHmac('sha256', secret).update(req.body).digest('hex');
+            if (!signature || signature !== computed) {
+                console.warn('Squarespace signature verification failed');
+                return res.status(401).send('Invalid signature');
+            }
+        }
+
+        // Parse JSON from raw body
+        const parsed = JSON.parse(req.body.toString('utf8'));
+        const eventType = req.headers['x-squarespace-event'] || 'order.updated';
+        const order = parsed?.data || parsed?.entity || parsed;
+        if (!order || !order.id) return res.status(200).send('No order');
+
+        const meta = await readIntegrationMeta();
+        if (meta.processedSquarespaceOrderIds.includes(order.id)) {
+            return res.status(200).send('Duplicate order ignored');
+        }
+
+        // Compute total paid
+        const amount = typeof order.grandTotal === 'number' ? order.grandTotal : (order.totals?.total || 0);
+        const date = (order.fulfillments?.[0]?.createdOn || order.createdOn || new Date().toISOString()).slice(0,10);
+        const description = `Squarespace order ${order.orderNumber || order.id}`;
+
+        const data = await readData();
+        const newIncome = {
+            id: Date.now(),
+            date,
+            amount,
+            source: 'Squarespace',
+            serviceType: 'Online Sale',
+            paymentMethod: order.channel || 'Card',
+            description,
+            timestamp: new Date().toISOString(),
+            integration: { provider: 'squarespace', orderId: order.id, eventType }
+        };
+        if (!data.income) data.income = [];
+        data.income.unshift(newIncome);
+        await writeData(data);
+
+        meta.processedSquarespaceOrderIds.push(order.id);
+        await writeIntegrationMeta(meta);
+        console.log(`🛍️ Squarespace income logged: $${amount} | order ${order.id}`);
+    res.json({ success: true });
+    } catch (e) {
+        console.error('Squarespace webhook error:', e);
+        res.status(500).json({ error: 'Failed to process Squarespace webhook' });
+    }
+});
+
+// Plaid integration for PNC bank
+let plaidClient = null;
+const PLAID_MOCK = process.env.PLAID_MOCK === 'true';
+try {
+    const { Configuration, PlaidApi, PlaidEnvironments } = require('plaid');
+    if (process.env.PLAID_CLIENT_ID && process.env.PLAID_SECRET) {
+        const config = new Configuration({
+            basePath: PlaidEnvironments[process.env.PLAID_ENV || 'sandbox'],
+            baseOptions: {
+                headers: {
+                    'PLAID-CLIENT-ID': process.env.PLAID_CLIENT_ID,
+                    'PLAID-SECRET': process.env.PLAID_SECRET,
+                },
+            },
+        });
+        plaidClient = new PlaidApi(config);
+    }
+} catch (e) {
+    console.warn('Plaid not initialized:', e.message);
+}
+
+// Create link token
+app.post('/api/plaid/create_link_token', async (req, res) => {
+    if (PLAID_MOCK) {
+        return res.json({ link_token: 'mock-link-token' });
+    }
+    if (!plaidClient) return res.status(400).json({ error: 'Plaid not configured' });
+    try {
+        const response = await plaidClient.linkTokenCreate({
+            user: { client_user_id: 'user-' + (process.env.USER || 'local') },
+            client_name: 'Financial Tracking',
+            products: ['transactions'],
+            country_codes: ['US'],
+            language: 'en',
+        });
+        res.json(response.data);
+    } catch (e) {
+        console.error('Plaid link token error:', e);
+        res.status(500).json({ error: 'Failed to create link token' });
+    }
+});
+
+// Exchange public token
+app.post('/api/plaid/exchange_public_token', async (req, res) => {
+    try {
+        const { public_token } = req.body || {};
+        const meta = await readIntegrationMeta();
+        if (PLAID_MOCK) {
+            meta.plaid.access_token = 'mock-access-token';
+            meta.plaid.item_id = 'mock-item-id';
+            await writeIntegrationMeta(meta);
+            return res.json({ status: 'linked' });
+        }
+        if (!plaidClient) return res.status(400).json({ error: 'Plaid not configured' });
+        const tokenResponse = await plaidClient.itemPublicTokenExchange({ public_token });
+        meta.plaid.access_token = tokenResponse.data.access_token;
+        meta.plaid.item_id = tokenResponse.data.item_id;
+        await writeIntegrationMeta(meta);
+        res.json({ status: 'linked' });
+    } catch (e) {
+        console.error('Plaid exchange token error:', e);
+        res.status(500).json({ error: 'Failed to exchange public token' });
+    }
+});
+
+// Sync transactions and auto-log < $75 expenses
+app.post('/api/plaid/sync', async (req, res) => {
+    try {
+        const meta = await readIntegrationMeta();
+        if (!meta.plaid.access_token) return res.status(400).json({ error: 'No Plaid access token' });
+
+        let transactions = [];
+        if (PLAID_MOCK) {
+            transactions = [
+                { transaction_id: 'mock1', amount: 12.45, date: new Date().toISOString().slice(0,10), merchant_name: 'Starbucks', category: ['Food and Drink'] },
+                { transaction_id: 'mock2', amount: 54.99, date: new Date(Date.now()-86400000).toISOString().slice(0,10), merchant_name: 'Office Depot', category: ['Shops'] },
+                { transaction_id: 'mock3', amount: 102.50, date: new Date(Date.now()-172800000).toISOString().slice(0,10), merchant_name: 'Verizon', category: ['Service'] }
+            ];
+        } else {
+            if (!plaidClient) return res.status(400).json({ error: 'Plaid not configured' });
+            const endDate = new Date();
+            const startDate = new Date();
+            startDate.setMonth(endDate.getMonth() - 1);
+            const txResponse = await plaidClient.transactionsGet({
+                access_token: meta.plaid.access_token,
+                start_date: startDate.toISOString().slice(0,10),
+                end_date: endDate.toISOString().slice(0,10),
+                options: { count: 100, offset: 0 }
+            });
+            transactions = txResponse.data.transactions || [];
+        }
+
+        const data = await readData();
+        let added = 0;
+        for (const tx of transactions) {
+            if (meta.processedPlaidTransactionIds.includes(tx.transaction_id)) continue;
+            const amountAbs = Math.abs(tx.amount);
+            const isExpense = tx.amount > 0;
+            if (!isExpense) continue;
+            if (amountAbs <= 75) {
+                const vendor = tx.merchant_name || tx.name || 'Unknown Vendor';
+                const categoryGuess = (tx.category && tx.category[0]) || 'Office Expenses';
+                const expense = {
+                    id: Date.now() + Math.floor(Math.random()*1000),
+                    date: tx.date,
+                    amount: amountAbs,
+                    vendor,
+                    category: mapPlaidCategory(categoryGuess),
+                    deductible: 'Yes',
+                    description: `Auto-logged from Bank via ${PLAID_MOCK ? 'Mock' : 'Plaid'} (${categoryGuess})`,
+                    timestamp: new Date().toISOString(),
+                    integration: { provider: PLAID_MOCK ? 'plaid-mock' : 'plaid', transaction_id: tx.transaction_id }
+                };
+                data.expenses.unshift(expense);
+                meta.processedPlaidTransactionIds.push(tx.transaction_id);
+                added++;
+            }
+        }
+        await writeData(data);
+        meta.plaid.last_sync = new Date().toISOString();
+        await writeIntegrationMeta(meta);
+        console.log(`🏦 Plaid ${PLAID_MOCK ? 'mock ' : ''}sync complete. Added ${added} expenses under $75.`);
+        res.json({ added, last_sync: meta.plaid.last_sync });
+    } catch (e) {
+        console.error('Plaid sync error:', e);
+        res.status(500).json({ error: 'Failed to sync transactions' });
+    }
+});
+
+// mapPlaidCategory now imported from utils
 
 // Handle 404 for API routes
 app.use('/api/*', (req, res) => {
@@ -900,6 +1115,8 @@ async function startServer() {
         
         // Initialize data
         await initializeData();
+    // Initialize Square (auto-detect env if needed)
+    await initSquareClient();
         
         // Start listening
         app.listen(PORT, () => {

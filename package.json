@@ -12,8 +12,11 @@
     "express-rate-limit": "^8.1.0",
     "express-validator": "^7.2.1",
     "helmet": "^8.1.0",
-    "node-fetch": "^3.3.2",
-    "sqlite3": "^5.1.7"
+  "node-fetch": "^3.3.2",
+  "sqlite3": "^5.1.7",
+  "stripe": "^18.5.0",
+  "plaid": "^15.0.0",
+  "square": "^33.0.0"
   },
   "description": "",
   "repository": {
@@ -27,6 +30,5 @@
     "url": "https://github.com/zrobards/financial-tracking/issues"
   },
   "homepage": "https://github.com/zrobards/financial-tracking#readme"
-  
   
 }
